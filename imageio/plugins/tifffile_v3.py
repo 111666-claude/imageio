@@ -85,6 +85,40 @@ def _get_resolution(page: tifffile.TiffPage) -> Dict[str, Any]:
     return metadata
 
 
+def _get_bit_depth(page: tifffile.TiffPage) -> Optional[int]:
+    """Encoded bits per sample from the TIFF ``BitsPerSample`` tag.
+
+    The value is read from the page metadata (via tifffile) without
+    decoding any pixel data. It describes the encoding of a single
+    sample/channel and therefore differs from ``page.dtype.itemsize * 8``
+    for sub-byte containers (e.g. 12-bit data in a uint16 container).
+
+    Returns ``None`` if no reliable scalar bit depth is available, e.g.
+    when the samples of a pixel do not share one bit depth.
+    """
+
+    bit_depth = getattr(page, "bitspersample", None)
+
+    if bit_depth is not None and not isinstance(bit_depth, int):
+        # tifffile only exposes a sequence here when the per-sample values
+        # are not all equal. Normalize a uniform sequence and report
+        # unknown for genuinely non-uniform samples.
+        try:
+            values = tuple(bit_depth)
+        except TypeError:
+            return None
+
+        if values and all(value == values[0] for value in values):
+            bit_depth = values[0]
+        else:
+            return None
+
+    if isinstance(bit_depth, (int, np.integer)):
+        return int(bit_depth)
+
+    return None
+
+
 class TifffilePlugin(PluginV3):
     """Support for tifffile as backend.
 
@@ -364,6 +398,8 @@ class TifffilePlugin(PluginV3):
         else:
             target_page = self._fh.series[index].pages[page_idx]
 
+        bit_depth = _get_bit_depth(target_page)
+
         if index is Ellipsis and page is None:
             n_series = len(self._fh.series)
             props = ImageProperties(
@@ -372,6 +408,7 @@ class TifffilePlugin(PluginV3):
                 n_images=n_series,
                 is_batch=True,
                 spacing=_get_resolution(target_page).get("resolution"),
+                bit_depth=bit_depth,
             )
         elif index is Ellipsis and page is Ellipsis:
             n_pages = len(self._fh.pages)
@@ -381,6 +418,7 @@ class TifffilePlugin(PluginV3):
                 n_images=n_pages,
                 is_batch=True,
                 spacing=_get_resolution(target_page).get("resolution"),
+                bit_depth=bit_depth,
             )
         else:
             props = ImageProperties(
@@ -388,6 +426,7 @@ class TifffilePlugin(PluginV3):
                 dtype=target_page.dtype,
                 is_batch=False,
                 spacing=_get_resolution(target_page).get("resolution"),
+                bit_depth=bit_depth,
             )
 
         return props

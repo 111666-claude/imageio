@@ -562,6 +562,44 @@ class PillowPlugin(PluginV3):
 
         return metadata
 
+    def _png_bit_depth(self) -> Optional[int]:
+        """Encoded bits per sample from the PNG IHDR chunk.
+
+        PNG stores the bit depth of every sample (channel) in the IHDR
+        chunk at a fixed offset. Reading it does not decode any pixel data.
+        Returns ``None`` if the resource is not a PNG or if the bit depth
+        cannot be determined reliably.
+        """
+
+        if self._image is None or self._image.format != "PNG":
+            return None
+
+        try:
+            fp = self.request.get_file()
+            position = fp.tell()
+            try:
+                fp.seek(0)
+                header = fp.read(26)
+            finally:
+                fp.seek(position)
+        except Exception:
+            # The stream is not seekable/readable or its position cannot be
+            # restored; bit depth is best-effort, so report it as unknown.
+            return None
+
+        if (
+            len(header) >= 26
+            and header[:8] == b"\x89PNG\r\n\x1a\n"
+            and header[12:16] == b"IHDR"
+        ):
+            bit_depth = header[24]
+            # Per the PNG specification valid IHDR bit depths are 1, 2, 4,
+            # 8 and 16. Anything else should not be trusted.
+            if bit_depth in (1, 2, 4, 8, 16):
+                return int(bit_depth)
+
+        return None
+
     def properties(self, index: int = None) -> ImageProperties:
         """Standardized ndimage metadata
         Parameters
@@ -620,9 +658,14 @@ class PillowPlugin(PluginV3):
         if len(pil_shape) > 2:
             shape = (*shape, *pil_shape[2:])
 
+        # Only PNG's IHDR currently provides a reliable encoding bit depth
+        # without decoding pixels; other formats report unknown (None).
+        bit_depth = self._png_bit_depth()
+
         return ImageProperties(
             shape=shape,
             dtype=dummy.dtype,
             n_images=n_frames,
             is_batch=index is Ellipsis,
+            bit_depth=bit_depth,
         )

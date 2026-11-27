@@ -2,7 +2,7 @@ from . import Request
 from ..typing import ArrayLike
 import numpy as np
 from typing import Optional, Dict, Any, Tuple, Union, List, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, InitVar
 
 
 @dataclass
@@ -32,6 +32,17 @@ class ImageProperties:
         corresponding to that axis is a tuple in which the i-th element
         indicates the spacing between the i-th and (i+1)-th pixel along that
         axis.
+    bit_depth : int, optional
+        The number of bits used by the file format to encode one sample
+        (channel) of an image, e.g. ``8`` for a regular RGB(A) PNG or ``16``
+        for a 16-bit grayscale TIFF. This is the encoding bit depth as stored
+        in the file and is read from format metadata without decoding the
+        pixels. It is *not* derived from the container ``dtype`` (a 12-bit
+        sample may be stored inside a uint16 container and still report
+        ``12``) nor from the number of channels (an 8-bit RGB image reports
+        ``8``, not ``24``). If the plugin/format cannot determine a reliable
+        bit depth, the value is ``None`` (unknown). ``bits_per_sample`` is
+        available as an alias.
 
     """
 
@@ -40,6 +51,23 @@ class ImageProperties:
     n_images: Optional[int] = None
     is_batch: bool = False
     spacing: Optional[tuple] = None
+    bit_depth: Optional[int] = None
+
+    # Alias for ``bit_depth`` matching the TIFF/PNG terminology. It is accepted
+    # as an init keyword and exposed as an identical attribute below.
+    bits_per_sample: InitVar[Optional[int]] = None
+
+    def __post_init__(self, bits_per_sample: Optional[int]) -> None:
+        if bits_per_sample is not None and self.bit_depth is None:
+            self.bit_depth = bits_per_sample
+
+        # Expose the ``bits_per_sample`` alias as a regular attribute.
+        self.bits_per_sample = self.bit_depth
+
+    @property
+    def bitdepth(self) -> Optional[int]:
+        """Alias for :attr:`bit_depth` (used by some imageio.core helpers)."""
+        return self.bit_depth
 
 
 class PluginV3:
