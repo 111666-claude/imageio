@@ -55,7 +55,32 @@ from ..core.v3_plugin_api import ImageProperties, PluginV3
 from ..typing import ArrayLike
 
 
-def _get_resolution(page: tifffile.TiffPage) -> Dict[str, Any]:
+# Policies controlling how unparsable resolution tags (e.g. a zero denominator)
+# are handled while reading TIFF metadata.
+RESOLUTION_POLICIES = ("raise", "warn", "ignore")
+
+
+class InvalidResolutionError(ValueError):
+    """Raised when a TIFF resolution tag cannot be interpreted.
+
+    This is raised by :class:`TifffilePlugin`'s metadata/properties methods
+    when the ``invalid_resolution_policy`` is set to ``"raise"`` and a
+    resolution tag (XResolution/YResolution) cannot be parsed, e.g. because
+    its denominator is zero.
+    """
+
+
+def _check_resolution_policy(policy: str) -> None:
+    if policy not in RESOLUTION_POLICIES:
+        raise ValueError(
+            f"Invalid invalid_resolution_policy {policy!r}. "
+            f"Expected one of {', '.join(map(repr, RESOLUTION_POLICIES))}."
+        )
+
+
+def _get_resolution(
+    page: tifffile.TiffPage, invalid_resolution_policy: str = "warn"
+) -> Dict[str, Any]:
     metadata = {}
 
     try:
@@ -76,11 +101,20 @@ def _get_resolution(page: tifffile.TiffPage) -> Dict[str, Any]:
         # tag 282 or 283 missing
         pass
     except ZeroDivisionError:
-        warnings.warn(
-            "Ignoring resolution metadata because at least one direction has a 0 "
-            "denominator.",
-            RuntimeWarning,
-        )
+        # the tags exist but at least one denominator is zero, so the
+        # resolution can not be interpreted
+        if invalid_resolution_policy == "raise":
+            raise InvalidResolutionError(
+                "Ignoring resolution metadata because at least one direction "
+                "has a 0 denominator."
+            )
+        elif invalid_resolution_policy == "warn":
+            warnings.warn(
+                "Ignoring resolution metadata because at least one direction "
+                "has a 0 denominator.",
+                RuntimeWarning,
+            )
+        # the "ignore" policy silently drops the unparsable resolution
 
     return metadata
 
@@ -229,7 +263,12 @@ class TifffilePlugin(PluginV3):
             return file.getvalue()
 
     def metadata(
-        self, *, index: int = Ellipsis, page: int = None, exclude_applied: bool = True
+        self,
+        *,
+        index: int = Ellipsis,
+        page: int = None,
+        exclude_applied: bool = True,
+        invalid_resolution_policy: str = "warn",
     ) -> Dict[str, Any]:
         """Format-Specific TIFF metadata.
 
@@ -243,14 +282,21 @@ class TifffilePlugin(PluginV3):
         Parameters
         ----------
         index : int
-            Select the series of which to extract metadata from. If Ellipsis, treat
-            page as a flat index into the file's pages.
+            Select the series of which to extract metadata from. If Ellipsis,
+            treat page as a flat index into the file's pages.
         page : int
             If not None, select the page of which to extract metadata from. If
             None, read series-level metadata or, if ``index=...`` global,
             file-level metadata.
         exclude_applied : bool
             For API compatibility. Currently ignored.
+        invalid_resolution_policy : {"raise", "warn", "ignore"}
+            What to do if the XResolution/YResolution tags exist but cannot be
+            interpreted, e.g. because they have a zero denominator. If
+            ``"raise"`` an :class:`InvalidResolutionError` is raised, if
+            ``"warn"`` (the default) a :class:`RuntimeWarning` is issued, and if
+            ``"ignore"`` the unparsable tags are silently omitted from the
+            returned metadata. Valid resolution tags are always returned as-is.
 
         Returns
         -------
@@ -258,6 +304,8 @@ class TifffilePlugin(PluginV3):
             A dictionary with information regarding the tiff flavor (file-level)
             or tiff tags (page-level).
         """
+
+        _check_resolution_policy(invalid_resolution_policy)
 
         if index is not Ellipsis and page is not None:
             target = self._fh.series[index].pages[page]
@@ -299,14 +347,20 @@ class TifffilePlugin(PluginV3):
                     "description1": target.description1,
                     "description": target.description,
                     "software": target.software,
-                    **_get_resolution(target),
+                    **_get_resolution(target, invalid_resolution_policy),
                     "datetime": target.datetime,
                 }
             )
 
         return metadata
 
-    def properties(self, *, index: int = None, page: int = None) -> ImageProperties:
+    def properties(
+        self,
+        *,
+        index: int = None,
+        page: int = None,
+        invalid_resolution_policy: str = "warn",
+    ) -> ImageProperties:
         """Standardized metadata.
 
         The properties returned depend on the value of both ``index`` and
@@ -330,6 +384,14 @@ class TifffilePlugin(PluginV3):
             If ``None`` return the properties of the full ndimage. If ``...``
             return the properties of the flattened index. If ``int``,
             return the properties of the page at the selected index only.
+        invalid_resolution_policy : {"raise", "warn", "ignore"}
+            What to do if the XResolution/YResolution tags exist but cannot be
+            interpreted, e.g. because they have a zero denominator. If
+            ``"raise"`` an :class:`InvalidResolutionError` is raised, if
+            ``"warn"`` (the default) a :class:`RuntimeWarning` is issued, and if
+            ``"ignore"`` the unparsable tags are silently ignored and
+            ``spacing`` is set to ``None``. Valid resolution tags are always
+            returned as-is.
 
         Returns
         -------
@@ -337,6 +399,8 @@ class TifffilePlugin(PluginV3):
             The standardized metadata (properties) of the selected ndimage or series.
 
         """
+        _check_resolution_policy(invalid_resolution_policy)
+
         index = index or 0
         page_idx = 0 if page in (None, Ellipsis) else page
 
@@ -345,6 +409,10 @@ class TifffilePlugin(PluginV3):
         else:
             target_page = self._fh.series[index].pages[page_idx]
 
+        spacing = _get_resolution(
+            target_page, invalid_resolution_policy
+        ).get("resolution")
+
         if index is Ellipsis and page is None:
             n_series = len(self._fh.series)
             props = ImageProperties(
@@ -352,7 +420,7 @@ class TifffilePlugin(PluginV3):
                 dtype=target_page.dtype,
                 n_images=n_series,
                 is_batch=True,
-                spacing=_get_resolution(target_page).get("resolution"),
+                spacing=spacing,
             )
         elif index is Ellipsis and page is Ellipsis:
             n_pages = len(self._fh.pages)
@@ -361,14 +429,14 @@ class TifffilePlugin(PluginV3):
                 dtype=target_page.dtype,
                 n_images=n_pages,
                 is_batch=True,
-                spacing=_get_resolution(target_page).get("resolution"),
+                spacing=spacing,
             )
         else:
             props = ImageProperties(
                 shape=target_page.shape,
                 dtype=target_page.dtype,
                 is_batch=False,
-                spacing=_get_resolution(target_page).get("resolution"),
+                spacing=spacing,
             )
 
         return props

@@ -2,6 +2,8 @@
 """
 
 import datetime
+import warnings
+
 import numpy as np
 import pytest
 import io
@@ -225,6 +227,178 @@ def test_missing_resolution_metadata(tmp_path):
     assert "ResolutionUnit" not in read_image2
     assert "resolution" not in read_image2
     assert "resolution_unit" not in read_image2
+
+
+@pytest.fixture(scope="module")
+def mixed_resolution_tiff(tmp_path_factory):
+    """A two-page TIFF where page 0 has unparsable resolution tags.
+
+    Page 0's XResolution/YResolution denominators are overwritten with zero,
+    while page 1 keeps its valid (1, 1) resolution.
+    """
+    tif_path = tmp_path_factory.mktemp("resolution") / "mixed.tif"
+    data = np.zeros((20, 10), dtype=np.uint8)
+
+    with iio.imopen(tif_path, "w") as file:
+        file.write(data)
+        file.write(data)
+
+    with tifffile.TiffFile(tif_path, mode="r+b") as tif:
+        tags = tif.pages[0].tags
+        tags["XResolution"].overwrite((1, 0))
+        tags["YResolution"].overwrite((0, 0))
+
+    return tif_path
+
+
+@pytest.mark.parametrize("policy", ["raise", "warn", "ignore"])
+def test_invalid_resolution_policy_metadata(mixed_resolution_tiff, policy):
+    from imageio.plugins.tifffile_v3 import InvalidResolutionError
+
+    # the bad page (index 0) follows the requested policy
+    if policy == "raise":
+        with pytest.raises(InvalidResolutionError):
+            iio.immeta(
+                mixed_resolution_tiff, index=0, invalid_resolution_policy=policy
+            )
+    elif policy == "warn":
+        with pytest.warns(RuntimeWarning):
+            bad_metadata = iio.immeta(
+                mixed_resolution_tiff, index=0, invalid_resolution_policy=policy
+            )
+        assert "resolution" not in bad_metadata
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            bad_metadata = iio.immeta(
+                mixed_resolution_tiff, index=0, invalid_resolution_policy=policy
+            )
+        assert "resolution" not in bad_metadata
+
+    # the raw tags and resolution_unit are still present regardless of policy
+    if policy != "raise":
+        assert bad_metadata["XResolution"] == (1, 0)
+        assert bad_metadata["YResolution"] == (0, 0)
+        assert bad_metadata["resolution_unit"] == 1
+
+    # the good page (index 1) always returns its resolution and never warns
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        good_metadata = iio.immeta(
+            mixed_resolution_tiff, index=1, invalid_resolution_policy=policy
+        )
+    assert good_metadata["resolution"] == (1.0, 1.0)
+
+    # flat page selection behaves identically to series selection
+    if policy == "raise":
+        with pytest.raises(InvalidResolutionError):
+            iio.immeta(
+                mixed_resolution_tiff,
+                index=...,
+                page=0,
+                invalid_resolution_policy=policy,
+            )
+    elif policy == "warn":
+        with pytest.warns(RuntimeWarning):
+            iio.immeta(
+                mixed_resolution_tiff,
+                index=...,
+                page=0,
+                invalid_resolution_policy=policy,
+            )
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            flat_metadata = iio.immeta(
+                mixed_resolution_tiff,
+                index=...,
+                page=0,
+                invalid_resolution_policy=policy,
+            )
+        assert "resolution" not in flat_metadata
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        flat_good = iio.immeta(
+            mixed_resolution_tiff, index=..., page=1, invalid_resolution_policy=policy
+        )
+    assert flat_good["resolution"] == (1.0, 1.0)
+
+
+@pytest.mark.parametrize("policy", ["raise", "warn", "ignore"])
+def test_invalid_resolution_policy_properties(mixed_resolution_tiff, policy):
+    from imageio.plugins.tifffile_v3 import InvalidResolutionError
+
+    # properties of the bad page follow the requested policy
+    if policy == "raise":
+        with pytest.raises(InvalidResolutionError):
+            iio.improps(
+                mixed_resolution_tiff, index=0, invalid_resolution_policy=policy
+            )
+    elif policy == "warn":
+        with pytest.warns(RuntimeWarning):
+            bad_props = iio.improps(
+                mixed_resolution_tiff, index=0, invalid_resolution_policy=policy
+            )
+        assert bad_props.spacing is None
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            bad_props = iio.improps(
+                mixed_resolution_tiff, index=0, invalid_resolution_policy=policy
+            )
+        assert bad_props.spacing is None
+
+    # the good page keeps its spacing and never warns
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        good_props = iio.improps(
+            mixed_resolution_tiff, index=1, invalid_resolution_policy=policy
+        )
+    assert good_props.spacing == (1.0, 1.0)
+
+    # batch queries read the first (bad) page's resolution and follow policy
+    if policy == "raise":
+        with pytest.raises(InvalidResolutionError):
+            iio.improps(
+                mixed_resolution_tiff, index=..., invalid_resolution_policy=policy
+            )
+    elif policy == "warn":
+        with pytest.warns(RuntimeWarning):
+            batch_props = iio.improps(
+                mixed_resolution_tiff,
+                index=...,
+                invalid_resolution_policy=policy,
+            )
+        assert batch_props.spacing is None
+        assert batch_props.n_images == 2
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            batch_props = iio.improps(
+                mixed_resolution_tiff,
+                index=...,
+                invalid_resolution_policy=policy,
+            )
+        assert batch_props.spacing is None
+        assert batch_props.n_images == 2
+
+
+def test_invalid_resolution_policy_value(mixed_resolution_tiff):
+    with pytest.raises(ValueError, match="invalid_resolution_policy"):
+        iio.immeta(mixed_resolution_tiff, index=0, invalid_resolution_policy="bogus")
+    with pytest.raises(ValueError, match="invalid_resolution_policy"):
+        iio.improps(mixed_resolution_tiff, index=0, invalid_resolution_policy="bogus")
+
+
+def test_invalid_resolution_policy_does_not_swallow_decode_errors(tmp_path):
+    # an unreadable file must still fail during pixel decoding and not be
+    # masked by the resolution policy machinery
+    garbage_path = tmp_path / "garbage.tif"
+    garbage_path.write_bytes(b"not a tiff")
+
+    with pytest.raises(OSError):
+        iio.imread(garbage_path)
 
 
 def test_read_bytes():
