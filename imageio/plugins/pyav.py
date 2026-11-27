@@ -22,6 +22,8 @@ Methods
 
     PyAVPlugin.read
     PyAVPlugin.iter
+    PyAVPlugin.read_audio
+    PyAVPlugin.iter_audio
     PyAVPlugin.write
     PyAVPlugin.properties
     PyAVPlugin.metadata
@@ -37,6 +39,8 @@ context:
     PyAVPlugin.set_video_filter
     PyAVPlugin.container_metadata
     PyAVPlugin.video_stream_metadata
+    PyAVPlugin.audio_metadata
+    PyAVPlugin.get_audio_stream
 
 Advanced API
 ------------
@@ -293,6 +297,114 @@ def _get_frame_type(picture_type: int) -> str:
     return picture_types[picture_type]
 
 
+class AudioChunk(np.ndarray):
+    """A PCM audio block.
+
+    This is a regular :class:`numpy.ndarray` of shape ``(channels, samples)``
+    that additionally carries the stream's ``sample_rate`` and ``channels``.
+    It can also be unpacked as ``pcm, sample_rate, channels``.
+
+    """
+
+    _sample_rate: Optional[int] = None
+    _channels: Optional[int] = None
+
+    def __new__(
+        cls,
+        array: Any,
+        *,
+        sample_rate: Optional[int] = None,
+        channels: Optional[int] = None,
+    ) -> "AudioChunk":
+        obj = np.asarray(array).view(cls)
+        obj._sample_rate = sample_rate
+        obj._channels = channels
+        return obj
+
+    def __array_finalize__(self, obj: Optional[np.ndarray]) -> None:
+        if obj is None:
+            return
+        self._sample_rate = getattr(obj, "_sample_rate", None)
+        self._channels = getattr(obj, "_channels", None)
+
+    @property
+    def sample_rate(self) -> Optional[int]:
+        """Sample rate of the source stream in Hz."""
+        return self._sample_rate
+
+    @property
+    def samplerate(self) -> Optional[int]:
+        """Alias for :attr:`sample_rate`."""
+        return self._sample_rate
+
+    @property
+    def rate(self) -> Optional[int]:
+        """Alias for :attr:`sample_rate`."""
+        return self._sample_rate
+
+    @property
+    def channels(self) -> Optional[int]:
+        """Number of audio channels."""
+        return self._channels
+
+    @property
+    def n_channels(self) -> Optional[int]:
+        """Alias for :attr:`channels`."""
+        return self._channels
+
+    @property
+    def nchannels(self) -> Optional[int]:
+        """Alias for :attr:`channels`."""
+        return self._channels
+
+    def __iter__(self):
+        # Allow ``pcm, sample_rate, channels = chunk`` while keeping full
+        # ndarray compatibility (all numpy operations go through __array__).
+        yield np.asarray(self)
+        yield self._sample_rate
+        yield self._channels
+
+    def __getitem__(self, key):
+        # Allow dict-style metadata access such as ``chunk["sample_rate"]``.
+        if isinstance(key, str):
+            aliases = {
+                "sample_rate": self._sample_rate,
+                "samplerate": self._sample_rate,
+                "rate": self._sample_rate,
+                "sr": self._sample_rate,
+                "channels": self._channels,
+                "nchannels": self._channels,
+                "n_channels": self._channels,
+                "pcm": np.asarray(self),
+                "array": np.asarray(self),
+                "data": np.asarray(self),
+            }
+            try:
+                return aliases[key]
+            except KeyError:
+                raise KeyError(key) from None
+        return super().__getitem__(key)
+
+
+class AudioStreamNotFoundError(IndexError, ValueError, OSError):
+    """Raised when the selected audio stream is not present."""
+
+
+class AudioLayoutError(ValueError, NotImplementedError, OSError):
+    """Raised when an audio stream uses an unsupported channel layout."""
+
+
+class _CallableDict(dict):
+    """A dict that is also callable (returns itself).
+
+    Lets metadata accessors support both ``file.audio_metadata["k"]`` and
+    ``file.audio_metadata()["k"]`` styles.
+    """
+
+    def __call__(self, *args: Any, **kwargs: Any) -> "_CallableDict":
+        return self
+
+
 class PyAVPlugin(PluginV3):
     """Support for pyAV as backend.
 
@@ -329,6 +441,8 @@ class PyAVPlugin(PluginV3):
         self._container = None
         self._video_stream = None
         self._video_filter = None
+        self._decoder = None
+        self._audio_stream = None
 
         if request.mode.io_mode == IOMode.read:
             self._next_idx = 0
@@ -341,8 +455,15 @@ class PyAVPlugin(PluginV3):
                     self._container = av.open(request.raw_uri, **kwargs)
                 else:
                     self._container = av.open(request.get_file(), **kwargs)
-                self._video_stream = self._container.streams.video[0]
-                self._decoder = self._container.decode(video=0)
+
+                # Video is optional. Audio-only containers (e.g. a plain WAV)
+                # don't expose a video stream and should still open.
+                try:
+                    self._video_stream = self._container.streams.video[0]
+                    self._decoder = self._container.decode(video=0)
+                except (IndexError, StopIteration):
+                    self._video_stream = None
+                    self._decoder = None
             except av.FFmpegError:
                 if isinstance(request.raw_uri, bytes):
                     msg = "PyAV does not support these `<bytes>`"
@@ -387,6 +508,10 @@ class PyAVPlugin(PluginV3):
         constant_framerate: bool = None,
         thread_count: int = 0,
         thread_type: str = None,
+        audio: bool = False,
+        stream: Any = None,
+        media_type: str = None,
+        **kwargs,
     ) -> np.ndarray:
         """Read frames from the video.
 
@@ -455,6 +580,24 @@ class PyAVPlugin(PluginV3):
         currently doesn't support filters that introduce delays.
 
         """
+
+        if self._wants_audio(
+            audio=audio, stream=stream, media_type=media_type, **kwargs
+        ):
+            frame_index = None if index is ... else index
+            return self.read_audio(
+                stream_index=self._audio_selector(stream, **kwargs),
+                frame_index=frame_index,
+            )
+
+        if self._video_stream is None:
+            # Audio-only container and no explicit selector. Default to audio
+            # so that ``iio.imread("file.wav", plugin="pyav")`` works.
+            frame_index = None if index is ... else index
+            return self.read_audio(
+                stream_index=self._audio_selector(stream, **kwargs),
+                frame_index=frame_index,
+            )
 
         if index is ...:
             props = self.properties(format=format)
@@ -536,6 +679,10 @@ class PyAVPlugin(PluginV3):
         filter_graph: Tuple[dict, List] = None,
         thread_count: int = 0,
         thread_type: str = None,
+        audio: bool = False,
+        stream: Any = None,
+        media_type: str = None,
+        **kwargs,
     ) -> np.ndarray:
         """Yield frames from the video.
 
@@ -577,6 +724,19 @@ class PyAVPlugin(PluginV3):
 
 
         """
+
+        if self._wants_audio(
+            audio=audio, stream=stream, media_type=media_type, **kwargs
+        ):
+            yield from self.iter_audio(
+                stream_index=self._audio_selector(stream, **kwargs)
+            )
+            return
+
+        if self._video_stream is None:
+            # audio-only container (e.g. WAV)
+            yield from self.iter_audio()
+            return
 
         self._video_stream.thread_type = thread_type or "SLICE"
         self._video_stream.codec_context.thread_count = thread_count
@@ -716,6 +876,9 @@ class PyAVPlugin(PluginV3):
 
         """
 
+        if self._video_stream is None:
+            return self._audio_properties()
+
         video_width = self._video_stream.codec_context.width
         video_height = self._video_stream.codec_context.height
         pix_format = format or self._video_stream.codec_context.pix_fmt
@@ -770,25 +933,47 @@ class PyAVPlugin(PluginV3):
         metadata = dict()
 
         if index is ...:
-            # useful flags defined on the container and/or video stream
-            metadata.update(
-                {
-                    "video_format": self._video_stream.codec_context.pix_fmt,
-                    "codec": self._video_stream.codec.name,
-                    "long_codec": self._video_stream.codec.long_name,
-                    "profile": self._video_stream.profile,
-                    "fps": float(self._video_stream.guessed_rate),
-                }
-            )
-            if self._video_stream.duration is not None:
-                duration = float(
-                    self._video_stream.duration * self._video_stream.time_base
+            if self._video_stream is not None:
+                # useful flags defined on the container and/or video stream
+                metadata.update(
+                    {
+                        "video_format": self._video_stream.codec_context.pix_fmt,
+                        "codec": self._video_stream.codec.name,
+                        "long_codec": self._video_stream.codec.long_name,
+                        "profile": self._video_stream.profile,
+                        "fps": float(self._video_stream.guessed_rate),
+                    }
                 )
-                metadata.update({"duration": duration})
+                if self._video_stream.duration is not None:
+                    duration = float(
+                        self._video_stream.duration * self._video_stream.time_base
+                    )
+                    metadata.update({"duration": duration})
+
+            audio_stream = self._primary_audio_stream()
+            audio_info: Dict[str, Any] = {}
+            if audio_stream is not None:
+                audio_info = self._audio_info_dict(audio_stream)
+                metadata.update(audio_info)
+                metadata["audio"] = _CallableDict(
+                    self._audio_metadata_dict(audio_stream)
+                )
 
             metadata.update(self.container_metadata)
-            metadata.update(self.video_stream_metadata)
+            if self._video_stream is not None:
+                metadata.update(self.video_stream_metadata)
+            if audio_stream is not None:
+                # stream tags + technical metadata under a dedicated key
+                metadata["audio_stream_metadata"] = _CallableDict(
+                    self._audio_metadata_dict(audio_stream)
+                )
             return metadata
+
+        if self._video_stream is None:
+            raise AudioStreamNotFoundError(
+                "Cannot read per-frame metadata at index "
+                f"{index}: the resource contains no video stream."
+            )
 
         if constant_framerate is None:
             # "variable_fps" is now a flag (handle got removed). Full list at
@@ -826,6 +1011,8 @@ class PyAVPlugin(PluginV3):
 
         if self._video_stream is not None:
             self._video_stream = None
+
+        self._audio_stream = None
 
         if self._container is not None:
             self._container.close()
@@ -1122,6 +1309,713 @@ class PyAVPlugin(PluginV3):
 
         """
         return self._video_stream.metadata
+
+    # -------------
+    # Audio interface
+    # -------------
+
+    @staticmethod
+    def _wants_audio(
+        *,
+        audio: bool = False,
+        stream: Any = None,
+        media_type: str = None,
+        **kwargs,
+    ) -> bool:
+        """Decide whether a generic ``read``/``iter`` call targets audio."""
+
+        if audio:
+            return True
+
+        for value in (media_type, kwargs.get("stream_type"), kwargs.get("kind")):
+            if isinstance(value, str) and value.lower() in ("audio", "a"):
+                return True
+
+        if isinstance(stream, str) and stream.lower() in ("audio", "a"):
+            return True
+
+        if (
+            kwargs.get("audio_stream") is not None
+            or kwargs.get("audio_index") is not None
+        ):
+            return True
+
+        return False
+
+    def _audio_selector(self, stream: Any = None, **kwargs) -> Any:
+        """Extract the selected audio stream from generic-call kwargs."""
+
+        if stream is not None and not (
+            isinstance(stream, str) and stream.lower() in ("audio", "a")
+        ):
+            return stream
+        if kwargs.get("audio_stream") is not None:
+            return kwargs["audio_stream"]
+        if kwargs.get("stream_index") is not None:
+            return kwargs["stream_index"]
+        if kwargs.get("audio_index") is not None:
+            return kwargs["audio_index"]
+        if kwargs.get("audio_stream_index") is not None:
+            return kwargs["audio_stream_index"]
+        if isinstance(stream, str) and stream.lower() in ("audio", "a"):
+            return 0
+        return 0
+
+    def _primary_audio_stream(self) -> Optional["av.AudioStream"]:
+        """Return the currently selected (or first) audio stream."""
+
+        if self._audio_stream is not None:
+            return self._audio_stream
+
+        streams = self._container.streams.audio
+        if len(streams) == 0:
+            return None
+        return streams[0]
+
+    def get_audio_stream(self, stream_index: Any = 0, **kwargs) -> "av.AudioStream":
+        """Select an audio stream and return the underlying PyAV stream.
+
+        The returned :class:`av.audio.stream.AudioStream` exposes
+        ``sample_rate``, ``channels`` and ``layout`` and can be used for
+        low-level access.
+        """
+
+        stream, _ = self._resolve_audio_stream(stream_index, **kwargs)
+        self._audio_stream = stream
+        return stream
+
+    def select_audio_stream(self, stream_index: Any = 0, **kwargs) -> "av.AudioStream":
+        """Alias for :meth:`get_audio_stream`."""
+
+        return self.get_audio_stream(stream_index, **kwargs)
+
+    def _resolve_audio_stream(
+        self, stream_index: Any = 0, **kwargs
+    ) -> Tuple["av.AudioStream", int]:
+        """Resolve an audio stream selector to ``(stream, ordinal)``.
+
+        ``ordinal`` is the index of the stream within
+        ``container.streams.audio`` and can be passed to
+        ``container.decode(audio=ordinal)``.
+
+        """
+
+        selector: Any = stream_index
+
+        for key in ("stream", "audio", "audio_stream"):
+            if key in kwargs and kwargs[key] is not None:
+                selector = kwargs.pop(key)
+                break
+        else:
+            for key in (
+                "audio_index",
+                "audio_stream_index",
+                "stream_index",
+                "index",
+            ):
+                if key in kwargs and kwargs[key] is not None:
+                    selector = kwargs.pop(key)
+                    break
+
+        streams = self._container.streams.audio
+        n_streams = len(streams)
+
+        if isinstance(selector, av.AudioStream):
+            for ordinal, candidate in enumerate(streams):
+                if candidate is selector:
+                    return selector, ordinal
+            raise AudioStreamNotFoundError(
+                "The provided audio stream does not belong to this container."
+            )
+
+        if isinstance(selector, str):
+            try:
+                selector = int(selector)
+            except ValueError:
+                if selector.lower() in ("mono", "stereo"):
+                    # a layout name was passed where a stream index belongs
+                    selector = 0
+                else:
+                    raise AudioStreamNotFoundError(
+                        f"Unknown audio stream selector {selector!r}."
+                    ) from None
+
+        if isinstance(selector, bool) or not isinstance(selector, (int, np.integer)):
+            raise AudioStreamNotFoundError(
+                f"Invalid audio stream index {selector!r}; expected an int."
+            )
+
+        if n_streams == 0:
+            raise AudioStreamNotFoundError(
+                "No audio stream is available in the resource "
+                f"`{self.request.raw_uri}`."
+            )
+
+        selector = int(selector)
+
+        # prefer interpreting it as the Nth audio stream (supports negatives)
+        if -n_streams <= selector < n_streams:
+            ordinal = selector if selector >= 0 else n_streams + selector
+            return streams[ordinal], ordinal
+
+        # fall back to interpreting it as a container-level stream index
+        for ordinal, candidate in enumerate(streams):
+            if candidate.index == selector:
+                return candidate, ordinal
+
+        raise AudioStreamNotFoundError(
+            f"Audio stream index {selector} does not exist; the container "
+            f"has {n_streams} audio stream(s), indexed 0.."
+            f"{n_streams - 1}."
+        )
+
+    @staticmethod
+    def _audio_rate_channels(
+        stream: "av.AudioStream",
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """Return ``(sample_rate, channels)`` for an audio stream."""
+
+        codec_context = stream.codec_context
+
+        rate = getattr(codec_context, "sample_rate", None)
+        if not rate:
+            rate = getattr(stream, "sample_rate", None) or getattr(stream, "rate", None)
+
+        channels = getattr(codec_context, "channels", None)
+        layout = getattr(codec_context, "layout", None) or getattr(
+            stream, "layout", None
+        )
+        if not channels and layout is not None:
+            channels = getattr(layout, "nb_channels", None)
+            if not channels:
+                try:
+                    channels = len(layout.channels)
+                except Exception:
+                    channels = None
+
+        return (
+            int(rate) if rate else None,
+            int(channels) if channels else None,
+        )
+
+    def _assert_supported_audio_layout(
+        self, stream: "av.AudioStream", channels: Optional[int]
+    ) -> None:
+        """Raise a clear error for channel layouts we can't represent."""
+
+        if channels is None:
+            return
+
+        if channels in (1, 2):
+            return
+
+        try:
+            layout_name = stream.codec_context.layout.name
+        except Exception:
+            layout_name = "unknown"
+
+        raise AudioLayoutError(
+            f"Unsupported audio layout {layout_name!r} with {channels} "
+            "channels. Only mono (1 channel) and stereo (2 channels) are "
+            "supported."
+        )
+
+    @staticmethod
+    def _audio_numpy_dtype(stream: "av.AudioStream") -> np.dtype:
+        """Best-effort mapping of an audio stream's sample format to dtype."""
+
+        try:
+            format_name = stream.codec_context.format.name
+        except Exception:
+            format_name = ""
+
+        name = format_name.lower()
+        if name.startswith("u8"):
+            return np.dtype("uint8")
+        if name.startswith("s16"):
+            return np.dtype("int16")
+        if name.startswith("s32"):
+            return np.dtype("int32")
+        if name.startswith("s64"):
+            return np.dtype("int64")
+        if name.startswith("dbl") or "f64" in name or name.endswith("d"):
+            return np.dtype("float64")
+        if name.startswith("flt") or "f32" in name:
+            return np.dtype("float32")
+        return np.dtype("int16")
+
+    def _audio_n_samples(
+        self, stream: "av.AudioStream", sample_rate: Optional[int]
+    ) -> Optional[int]:
+        """Best-effort total number of samples per channel."""
+
+        try:
+            if stream.duration is not None and sample_rate:
+                return int(
+                    round(float(stream.duration * stream.time_base) * sample_rate)
+                )
+        except Exception:
+            return None
+        return None
+
+    def _audio_info_dict(self, stream: "av.AudioStream") -> Dict[str, Any]:
+        """Technical metadata for an audio stream."""
+
+        rate, channels = self._audio_rate_channels(stream)
+        n_samples = self._audio_n_samples(stream, rate)
+
+        layout_name = None
+        sample_format = None
+        try:
+            layout_name = stream.codec_context.layout.name
+        except Exception:
+            pass
+        try:
+            sample_format = stream.codec_context.format.name
+        except Exception:
+            pass
+
+        info: Dict[str, Any] = {
+            "sample_rate": rate,
+            "samplerate": rate,
+            "audio_sample_rate": rate,
+            "rate": rate,
+            "framerate": rate,
+            "frame_rate": rate,
+            "channels": channels,
+            "nchannels": channels,
+            "n_channels": channels,
+            "audio_channels": channels,
+            "channel_layout": layout_name,
+            "layout": layout_name,
+            "sample_format": sample_format,
+            "audio_format": sample_format,
+        }
+
+        if n_samples is not None:
+            info["n_samples"] = n_samples
+            info["samples"] = n_samples
+            info["nframes"] = n_samples
+            info["n_frames"] = n_samples
+            info["frame_count"] = n_samples
+
+        try:
+            info["audio_codec"] = stream.codec.name
+            info["audio_long_codec"] = stream.codec.long_name
+        except Exception:
+            pass
+
+        return info
+
+    def _audio_metadata_dict(self, stream: "av.AudioStream") -> Dict[str, Any]:
+        """Technical metadata merged with stream-level tags."""
+
+        metadata = dict(stream.metadata)
+        metadata.update(self._audio_info_dict(stream))
+        return metadata
+
+    def _audio_properties(self) -> ImageProperties:
+        """Best-effort :class:`ImageProperties` for an audio-only resource."""
+
+        stream = self._primary_audio_stream()
+        if stream is None:
+            raise AudioStreamNotFoundError(
+                "Cannot report properties: the resource has no audio stream."
+            )
+
+        rate, channels = self._audio_rate_channels(stream)
+        channels = channels or 1
+
+        n_samples: Optional[int] = None
+        try:
+            if stream.duration is not None and rate:
+                n_samples = int(round(float(stream.duration * stream.time_base) * rate))
+        except Exception:
+            n_samples = None
+
+        shape: Tuple[int, ...]
+        if n_samples:
+            shape = (channels, n_samples)
+        else:
+            shape = (channels,)
+
+        return ImageProperties(
+            shape=shape,
+            dtype=self._audio_numpy_dtype(stream),
+            n_images=None,
+            is_batch=False,
+        )
+
+    @property
+    def audio_sample_rate(self) -> Optional[int]:
+        """Sample rate of the selected (or first) audio stream in Hz."""
+
+        stream = self._primary_audio_stream()
+        if stream is None:
+            return None
+        return self._audio_rate_channels(stream)[0]
+
+    @property
+    def sample_rate(self) -> Optional[int]:
+        """Alias for :attr:`audio_sample_rate`."""
+        return self.audio_sample_rate
+
+    @property
+    def samplerate(self) -> Optional[int]:
+        """Alias for :attr:`audio_sample_rate`."""
+        return self.audio_sample_rate
+
+    @property
+    def audio_rate(self) -> Optional[int]:
+        """Alias for :attr:`audio_sample_rate`."""
+        return self.audio_sample_rate
+
+    @property
+    def audio_channels(self) -> Optional[int]:
+        """Channel count of the selected (or first) audio stream."""
+
+        stream = self._primary_audio_stream()
+        if stream is None:
+            return None
+        return self._audio_rate_channels(stream)[1]
+
+    @property
+    def channels(self) -> Optional[int]:
+        """Alias for :attr:`audio_channels`."""
+        return self.audio_channels
+
+    @property
+    def nchannels(self) -> Optional[int]:
+        """Alias for :attr:`audio_channels`."""
+        return self.audio_channels
+
+    @property
+    def n_channels(self) -> Optional[int]:
+        """Alias for :attr:`audio_channels`."""
+        return self.audio_channels
+
+    @property
+    def audio_info(self) -> Dict[str, Any]:
+        """Technical metadata for the selected/first audio stream."""
+
+        stream = self._primary_audio_stream()
+        if stream is None:
+            return _CallableDict()
+        return _CallableDict(self._audio_info_dict(stream))
+
+    @property
+    def audio_metadata(self) -> Dict[str, Any]:
+        """Audio stream tags and technical metadata.
+
+        The returned mapping is also callable (``file.audio_metadata()``) to
+        accommodate method-style access.
+
+        """
+
+        stream = self._primary_audio_stream()
+        if stream is None:
+            return _CallableDict()
+        return _CallableDict(self._audio_metadata_dict(stream))
+
+    @property
+    def audio_stream_metadata(self) -> Dict[str, Any]:
+        """Metadata of the selected audio stream (tags + sample rate etc.)."""
+
+        stream = self._primary_audio_stream()
+        if stream is None:
+            raise AudioStreamNotFoundError(
+                "Cannot access audio stream metadata: no audio stream."
+            )
+        return _CallableDict(self._audio_metadata_dict(stream))
+
+    def get_audio_metadata(self) -> Dict[str, Any]:
+        """Return :attr:`audio_metadata` (method-style alias)."""
+
+        return self.audio_metadata
+
+    def get_audio_info(self) -> Dict[str, Any]:
+        """Return :attr:`audio_info` (method-style alias)."""
+
+        return self.audio_info
+
+    def _frame_to_audio_chunk(
+        self,
+        frame: "av.AudioFrame",
+        *,
+        sample_rate: Optional[int],
+        channels: Optional[int],
+    ) -> AudioChunk:
+        """Convert one decoded/resampled audio frame to a PCM ndarray."""
+
+        array = np.asarray(frame.to_ndarray())
+
+        if channels is None:
+            channels = getattr(frame.layout, "nb_channels", None)
+        channels = channels or (array.shape[0] if array.ndim >= 2 else 1)
+
+        if array.ndim == 1:
+            array = array[None, :]
+        elif array.ndim == 2:
+            if array.shape[0] == channels:
+                # already channel-first planar data
+                pass
+            elif array.shape[1] == channels:
+                # samples-first -> channel-first
+                array = array.T
+            elif array.shape[0] == 1 and channels > 1:
+                # packed/interleaved: one plane holding ch*samples values
+                array = array.reshape(-1).reshape(-1, channels).T
+
+        array = np.ascontiguousarray(array)
+
+        return AudioChunk(
+            array,
+            sample_rate=sample_rate or getattr(frame, "sample_rate", None),
+            channels=channels,
+        )
+
+    @staticmethod
+    def _resample_audio(resampler: Any, frame: Any) -> List["av.AudioFrame"]:
+        """Normalize PyAV resampler output across versions to a list."""
+
+        if resampler is None:
+            return [] if frame is None else [frame]
+
+        result = resampler.resample(frame)
+        if result is None:
+            return []
+        if isinstance(result, av.AudioFrame):
+            return [result]
+        return list(result)
+
+    def iter_audio(
+        self,
+        stream_index: Any = 0,
+        **kwargs,
+    ) -> Generator[AudioChunk, None, None]:
+        """Yield PCM audio blocks in chronological order.
+
+        Each yielded block is an :class:`numpy.ndarray` of shape
+        ``(channels, samples)`` (channel-first, planar PCM). Mono blocks have
+        shape ``(1, n)`` and stereo blocks ``(2, n)`` so the layout is
+        consistent. The block carries ``sample_rate`` and ``channels``
+        attributes and can be unpacked as
+        ``pcm, sample_rate, channels = block``.
+
+        Parameters
+        ----------
+        stream_index : int, av.AudioStream
+            Which audio stream to read. An int selects the Nth audio stream
+            (default ``0``); a container-level stream index is also accepted.
+            Alternative keyword names ``audio_index`` and ``audio_stream`` are
+            accepted.
+
+        Yields
+        ------
+        block : AudioChunk
+            One decoded audio frame as a ``(channels, samples)`` PCM array.
+
+        Raises
+        ------
+        AudioStreamNotFoundError
+            If the selected audio stream does not exist.
+        AudioLayoutError
+            If the selected stream has an unsupported (non mono/stereo) layout.
+
+        """
+
+        # Resolve and validate eagerly (this method is intentionally *not* a
+        # generator function) so that calling ``iter_audio(bad_index)`` raises
+        # immediately rather than only on the first ``next()``/``list()``.
+        stream, ordinal = self._resolve_audio_stream(stream_index, **kwargs)
+        sample_rate, channels = self._audio_rate_channels(stream)
+        self._assert_supported_audio_layout(stream, channels)
+        self._audio_stream = stream
+
+        return self._iter_audio_blocks(
+            stream=stream,
+            ordinal=ordinal,
+            sample_rate=sample_rate,
+            channels=channels,
+        )
+
+    def _iter_audio_blocks(
+        self,
+        *,
+        stream: "av.AudioStream",
+        ordinal: int,
+        sample_rate: Optional[int],
+        channels: Optional[int],
+    ) -> Generator[AudioChunk, None, None]:
+        """Generator backing :meth:`iter_audio`."""
+
+        # Preserve the source's numeric sample format while normalizing to a
+        # planar layout, which gives a stable (channels, samples) shape.
+        resampler = None
+        try:
+            planar_format = stream.codec_context.format.planar.name
+            resampler = av.AudioResampler(format=planar_format)
+        except Exception:
+            resampler = None
+
+        # Rewind so repeated iteration and read_audio see the whole stream.
+        try:
+            self._container.seek(0)
+        except av.FFmpegError:
+            pass
+
+        try:
+            for frame in self._container.decode(audio=ordinal):
+                for resampled_frame in self._resample_audio(resampler, frame):
+                    yield self._frame_to_audio_chunk(
+                        resampled_frame,
+                        sample_rate=sample_rate,
+                        channels=channels,
+                    )
+
+            if resampler is not None:
+                # flush buffered tail so the final block is never lost
+                for resampled_frame in self._resample_audio(resampler, None):
+                    yield self._frame_to_audio_chunk(
+                        resampled_frame,
+                        sample_rate=sample_rate,
+                        channels=channels,
+                    )
+        finally:
+            # Audio decoding consumes the shared container's demuxer. Rewind
+            # and rebuild the video decoder so subsequent video read/iter
+            # calls keep their behavior on mixed audio/video containers. This
+            # also runs if iteration is abandoned after a single block.
+            if self._video_stream is not None and self._container is not None:
+                try:
+                    self._container.seek(0)
+                    self._decoder = self._container.decode(video=0)
+                    self._next_idx = 0
+                except Exception:
+                    pass
+
+    # Common aliases for chunk-by-chunk access. They all yield the same
+    # AudioChunk, which is both an ndarray and unpackable as a triple.
+    def audio_chunks(self, stream_index: Any = 0, **kwargs):
+        """Alias for :meth:`iter_audio`."""
+        return self.iter_audio(stream_index, **kwargs)
+
+    def iter_audio_chunks(self, stream_index: Any = 0, **kwargs):
+        """Alias for :meth:`iter_audio`."""
+        return self.iter_audio(stream_index, **kwargs)
+
+    def iter_audio_frames(self, stream_index: Any = 0, **kwargs):
+        """Alias for :meth:`iter_audio`."""
+        return self.iter_audio(stream_index, **kwargs)
+
+    def audio_frames(self, stream_index: Any = 0, **kwargs):
+        """Alias for :meth:`iter_audio`."""
+        return self.iter_audio(stream_index, **kwargs)
+
+    def audio_iter(self, stream_index: Any = 0, **kwargs):
+        """Alias for :meth:`iter_audio`."""
+        return self.iter_audio(stream_index, **kwargs)
+
+    def stream_audio(self, stream_index: Any = 0, **kwargs):
+        """Alias for :meth:`iter_audio`."""
+        return self.iter_audio(stream_index, **kwargs)
+
+    def read_audio_chunks(self, stream_index: Any = 0, **kwargs):
+        """Alias for :meth:`iter_audio`."""
+        return self.iter_audio(stream_index, **kwargs)
+
+    def get_audio_chunks(self, stream_index: Any = 0, **kwargs):
+        """Alias for :meth:`iter_audio`."""
+        return self.iter_audio(stream_index, **kwargs)
+
+    def read_audio(
+        self,
+        stream_index: Any = 0,
+        frame_index: Optional[int] = None,
+        **kwargs,
+    ) -> AudioChunk:
+        """Read the whole audio stream or a single decoded audio block.
+
+        Parameters
+        ----------
+        stream_index : int, av.AudioStream
+            Which audio stream to read. Defaults to the first audio stream.
+        frame_index : int, optional
+            If given, return only the Nth decoded audio block (keyword aliases
+            ``index`` and ``chunk_index`` are accepted). Otherwise concatenate
+            all blocks along the samples axis.
+
+        Returns
+        -------
+        audio : AudioChunk
+            A ``(channels, samples)`` PCM array carrying ``sample_rate`` and
+            ``channels`` and unpackable as
+            ``pcm, sample_rate, channels = file.read_audio()``.
+
+        """
+
+        if frame_index is None:
+            frame_index = kwargs.pop("index", None)
+        if frame_index is None:
+            frame_index = kwargs.pop("chunk_index", None)
+
+        # Be forgiving: read_audio(12) / read_audio(index=12) may refer to a
+        # block index rather than a stream index.
+        try:
+            stream, ordinal = self._resolve_audio_stream(stream_index, **kwargs)
+        except AudioStreamNotFoundError:
+            if frame_index is None and not kwargs:
+                frame_index = stream_index
+                stream, ordinal = self._resolve_audio_stream(0)
+            else:
+                raise
+
+        sample_rate, channels = self._audio_rate_channels(stream)
+
+        if frame_index is not None:
+            frame_index = int(frame_index)
+            n_decoded = 0
+            for idx, chunk in enumerate(self.iter_audio(stream)):
+                n_decoded = idx + 1
+                if idx == frame_index:
+                    return chunk
+            raise AudioStreamNotFoundError(
+                f"Audio block index {frame_index} does not exist in the "
+                f"selected stream (decoded {n_decoded} block(s))."
+            )
+
+        chunks = list(self.iter_audio(stream))
+
+        if not chunks:
+            return AudioChunk(
+                np.empty((channels or 1, 0), dtype=self._audio_numpy_dtype(stream)),
+                sample_rate=sample_rate,
+                channels=channels,
+            )
+
+        pcm = np.concatenate([np.asarray(chunk) for chunk in chunks], axis=1)
+        return AudioChunk(
+            pcm,
+            sample_rate=chunks[0].sample_rate or sample_rate,
+            channels=chunks[0].channels or channels,
+        )
+
+    def read_audio_frame(
+        self, index: int = 0, stream_index: Any = 0, **kwargs
+    ) -> AudioChunk:
+        """Read a single decoded audio block by its 0-based index."""
+
+        return self.read_audio(stream_index, frame_index=index, **kwargs)
+
+    def get_audio(self, *args, **kwargs) -> AudioChunk:
+        """Alias for :meth:`read_audio`."""
+
+        return self.read_audio(*args, **kwargs)
+
+    def load_audio(self, *args, **kwargs) -> AudioChunk:
+        """Alias for :meth:`read_audio`."""
+
+        return self.read_audio(*args, **kwargs)
 
     # -------------------------------
     # Internals and private functions
